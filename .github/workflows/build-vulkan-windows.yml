@@ -1,0 +1,99 @@
+name: Build whisper.cpp Vulkan (Windows x64)
+
+# Builds upstream ggml-org/whisper.cpp with the Vulkan backend on a Windows
+# runner and publishes a zip (whisper-cli, whisper-server, ...) as a release
+# on THIS repo. Runs only on demand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "whisper.cpp tag/branch to build (blank = latest release tag)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve whisper.cpp ref
+        id: ref
+        shell: bash
+        run: |
+          REF="${{ github.event.inputs.ref }}"
+          if [ -z "$REF" ]; then
+            REF=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/ggml-org/whisper.cpp 'v*' | head -1 | sed 's#.*refs/tags/##')
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Building whisper.cpp @ $REF"
+
+      - name: Checkout upstream whisper.cpp
+        shell: bash
+        run: git clone --depth 1 --branch "${{ steps.ref.outputs.ref }}" https://github.com/ggml-org/whisper.cpp src
+
+      - name: Install Vulkan SDK (headers, loader, glslc shader compiler)
+        shell: pwsh
+        run: |
+          $ver = (Invoke-RestMethod "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
+          Write-Host "Vulkan SDK $ver"
+          $url = "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\vulkan-sdk.exe"
+          & "$env:RUNNER_TEMP\vulkan-sdk.exe" --accept-licenses --default-answer --confirm-command install
+          $sdk = "C:\VulkanSDK\$ver"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { throw "glslc.exe not found in $sdk" }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Configure
+        shell: pwsh
+        working-directory: src
+        run: >
+          cmake -B build -A x64
+          -DGGML_VULKAN=ON
+          -DGGML_NATIVE=OFF
+          -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
+          -DBUILD_SHARED_LIBS=OFF
+          -DWHISPER_BUILD_EXAMPLES=ON
+          -DWHISPER_BUILD_TESTS=OFF
+
+      - name: Build
+        shell: pwsh
+        working-directory: src
+        run: cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Smoke test (no GPU on the runner, so just check it starts)
+        shell: pwsh
+        working-directory: src
+        run: |
+          Get-ChildItem build\bin\Release\*.exe | Select-Object Name, Length
+          & build\bin\Release\whisper-cli.exe --help | Select-Object -First 5
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ref = "${{ steps.ref.outputs.ref }}"
+          $dir = "whisper-vulkan-win-x64-$ref"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item src\build\bin\Release\*.exe $dir
+          Copy-Item src\LICENSE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          "ZIP=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper-vulkan-win-x64
+          path: ${{ env.ZIP }}
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="vulkan-win-${{ steps.ref.outputs.ref }}"
+          gh release delete "$TAG" --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" \
+            --title "whisper.cpp ${{ steps.ref.outputs.ref }} (Vulkan, Windows x64)" \
+            --notes "Built from ggml-org/whisper.cpp ${{ steps.ref.outputs.ref }} with GGML_VULKAN=ON. Needs a Vulkan-capable GPU driver (Intel, AMD, NVIDIA) and a ggml model file."
